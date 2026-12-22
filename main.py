@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import json
 import logging
 from urllib.parse import urlencode
 from datetime import datetime
@@ -20,15 +21,12 @@ from playwright.sync_api import (
 # =====================================================
 
 AMAZON_BASE_URL = "https://www.amazon.in"
-
 AFFILIATE_TAG = "kriash111-21"
 
 TARGET_PRODUCTS = 100
-
 MAX_SEARCH_PAGES = 15
 
 SEARCH_DELAY = 4
-
 DETAIL_DELAY = 3
 
 OUTPUT_DIRECTORY = "output"
@@ -42,6 +40,8 @@ CSV_FILE = os.path.join(
     OUTPUT_DIRECTORY,
     "amazon_products.csv"
 )
+
+IS_CI = os.environ.get("CI", "").lower() == "true"
 
 
 # =====================================================
@@ -57,7 +57,6 @@ GOOGLE_SPREADSHEET_ID = (
     "1t7W6Wp9aF703gZIDhzAo8Qao1Gp51Apffs9BL3KAkxE"
 )
 
-# Worksheet/tab ID from the URL's gid parameter.
 GOOGLE_WORKSHEET_ID = 432452355
 
 GOOGLE_SHEET_HEADERS = [
@@ -125,23 +124,16 @@ def generate_affiliate_link(asin):
         "tag": AFFILIATE_TAG
     })
 
-    return (
-        f"{AMAZON_BASE_URL}/dp/{asin}/?{params}"
-    )
+    return f"{AMAZON_BASE_URL}/dp/{asin}/?{params}"
 
 
 def safe_text(locator):
 
     try:
-
         if locator.count() > 0:
-
             return clean_text(
-                locator.first.inner_text(
-                    timeout=3000
-                )
+                locator.first.inner_text(timeout=3000)
             )
-
     except Exception:
         pass
 
@@ -151,13 +143,8 @@ def safe_text(locator):
 def safe_attribute(locator, attribute):
 
     try:
-
         if locator.count() > 0:
-
-            return locator.first.get_attribute(
-                attribute
-            )
-
+            return locator.first.get_attribute(attribute)
     except Exception:
         pass
 
@@ -172,40 +159,72 @@ def create_output_directory():
     )
 
 
-
 # =====================================================
-# GOOGLE SHEETS INTEGRATION
+# GOOGLE SHEETS CONNECTION
 # =====================================================
 
 def connect_google_sheet():
-    """Connect to the configured Google Sheets worksheet."""
+    """
+    GitHub Actions:
+        Uses GOOGLE_SERVICE_ACCOUNT_JSON secret.
 
-    if not os.path.isfile(GOOGLE_CREDENTIALS_FILE):
-        raise FileNotFoundError(
-            "Google credentials file not found: "
-            f"{GOOGLE_CREDENTIALS_FILE}"
+    Local computer:
+        Uses credentials.json.
+    """
+
+    credentials_json = os.environ.get(
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        ""
+    ).strip()
+
+    if credentials_json:
+
+        try:
+            service_account_info = json.loads(
+                credentials_json
+            )
+
+            client = gspread.service_account_from_dict(
+                service_account_info
+            )
+
+        except json.JSONDecodeError as error:
+
+            raise RuntimeError(
+                "GOOGLE_SERVICE_ACCOUNT_JSON contains invalid JSON."
+            ) from error
+
+    elif os.path.isfile(GOOGLE_CREDENTIALS_FILE):
+
+        client = gspread.service_account(
+            filename=GOOGLE_CREDENTIALS_FILE
         )
 
-    client = gspread.service_account(
-        filename=GOOGLE_CREDENTIALS_FILE
+    else:
+
+        raise FileNotFoundError(
+            "Google credentials not found. Configure "
+            "GOOGLE_SERVICE_ACCOUNT_JSON in GitHub Secrets "
+            "or provide credentials.json locally."
+        )
+
+    spreadsheet = client.open_by_key(
+        GOOGLE_SPREADSHEET_ID
     )
 
-    spreadsheet = client.open_by_key(GOOGLE_SPREADSHEET_ID)
     worksheet = spreadsheet.get_worksheet_by_id(
         GOOGLE_WORKSHEET_ID
     )
 
     if worksheet is None:
         raise RuntimeError(
-            "Could not find the worksheet. Check the gid in "
-            "the Google Sheets URL."
+            "Google worksheet not found. Verify the worksheet gid."
         )
 
     return worksheet
 
 
 def extract_asin(value):
-    """Extract a 10-character ASIN from a product or affiliate URL."""
 
     if not value:
         return ""
@@ -221,23 +240,20 @@ def extract_asin(value):
     if match:
         return match.group(1).upper()
 
-    if re.fullmatch(r"[A-Z0-9]{10}", value, re.IGNORECASE):
+    if re.fullmatch(
+        r"[A-Z0-9]{10}",
+        value,
+        re.IGNORECASE
+    ):
         return value.upper()
 
     return ""
 
 
 def sync_products_to_google_sheet(products):
-    """
-    Append products to Google Sheets.
-
-    Existing rows are not overwritten. Duplicate ASINs are skipped.
-    Existing worksheet columns are preserved; ProductUrl is added
-    at the end if it does not already exist.
-    """
 
     if not products:
-        logger.info("No products supplied for Google Sheets sync.")
+        logger.info("No products to sync.")
         return 0
 
     worksheet = connect_google_sheet()
@@ -245,20 +261,22 @@ def sync_products_to_google_sheet(products):
     headers = worksheet.row_values(1)
 
     if not headers:
+
         headers = GOOGLE_SHEET_HEADERS.copy()
+
         worksheet.update(
             values=[headers],
             range_name="A1"
         )
-    else:
-        # Keep the user's existing column order and add ProductUrl
-        # only when it is missing.
-        if "ProductUrl" not in headers:
-            headers.append("ProductUrl")
-            worksheet.update(
-                values=[headers],
-                range_name="A1"
-            )
+
+    elif "ProductUrl" not in headers:
+
+        headers.append("ProductUrl")
+
+        worksheet.update(
+            values=[headers],
+            range_name="A1"
+        )
 
     existing_records = worksheet.get_all_records()
 
@@ -266,6 +284,7 @@ def sync_products_to_google_sheet(products):
     max_product_id = 0
 
     for record in existing_records:
+
         asin = (
             extract_asin(record.get("ProductUrl"))
             or extract_asin(record.get("AffiliateUrl"))
@@ -285,18 +304,24 @@ def sync_products_to_google_sheet(products):
     rows_to_append = []
 
     for product in products:
-        asin = str(product.get("ASIN", "")).strip().upper()
 
-        if not re.fullmatch(r"[A-Z0-9]{10}", asin):
+        asin = str(
+            product.get("ASIN", "")
+        ).strip().upper()
+
+        if not re.fullmatch(
+            r"[A-Z0-9]{10}",
+            asin
+        ):
             logger.warning(
-                "Skipping product without a valid ASIN: %s",
+                "Skipping product with invalid ASIN: %s",
                 product.get("Product Name", "")
             )
             continue
 
         if asin in existing_asins:
             logger.info(
-                "Google Sheets duplicate skipped: %s",
+                "Duplicate product skipped: %s",
                 asin
             )
             continue
@@ -313,11 +338,9 @@ def sync_products_to_google_sheet(products):
 
         max_product_id += 1
 
-        # Map the scraper's field names to the spreadsheet's headers.
         row_data = {
             "ProductId": max_product_id,
             "ProductName": product.get("Product Name", ""),
-            # This scraper does not collect price; leave it blank.
             "Price": "",
             "Category": product.get("Category", ""),
             "Keyword": product.get("Category", ""),
@@ -343,11 +366,14 @@ def sync_products_to_google_sheet(products):
             for header in headers
         ])
 
-        # Prevent duplicates within this same upload batch.
         existing_asins.add(asin)
 
     if not rows_to_append:
-        logger.info("Google Sheets is already up to date; no new rows.")
+
+        logger.info(
+            "Google Sheets is already up to date."
+        )
+
         return 0
 
     worksheet.append_rows(
@@ -375,19 +401,15 @@ def check_access(page):
         "captcha" in current_url
         or "validatecaptcha" in current_url
     ):
-
         raise RuntimeError(
             "Amazon CAPTCHA detected. Scraping stopped."
         )
 
     try:
-
         body = page.locator("body").inner_text(
             timeout=5000
         ).lower()
-
     except Exception:
-
         body = ""
 
     restricted_messages = [
@@ -401,7 +423,6 @@ def check_access(page):
     for message in restricted_messages:
 
         if message in body:
-
             raise RuntimeError(
                 f"Amazon access restriction detected: {message}"
             )
@@ -435,7 +456,7 @@ def search_products(page, category, target_count):
         )
 
         logger.info(
-            "Opening page %s",
+            "Opening search page %s",
             page_number
         )
 
@@ -458,7 +479,7 @@ def search_products(page, category, target_count):
             card_count = cards.count()
 
             logger.info(
-                "Cards found: %s",
+                "Product cards found: %s",
                 card_count
             )
 
@@ -507,35 +528,22 @@ def search_products(page, category, target_count):
                 )
 
                 products[asin] = {
-
                     "Category": category,
-
                     "ASIN": asin,
-
                     "Product Name": title,
-
                     "Brand": "",
-
                     "Description": "",
-
                     "Features": "",
-
                     "Rating": rating,
-
                     "Review Count": review_count,
-
                     "Image URL": image,
-
                     "Product URL": (
                         f"{AMAZON_BASE_URL}/dp/{asin}/"
                     ),
-
                     "Affiliate Link": (
                         generate_affiliate_link(asin)
                     ),
-
                     "Details Status": "Pending",
-
                     "Scraped At": datetime.now().strftime(
                         "%Y-%m-%d %H:%M:%S"
                     )
@@ -587,7 +595,7 @@ def scrape_product_details(page, product):
     )
 
     logger.info(
-        "Extracting details for ASIN: %s",
+        "Extracting product details: %s",
         asin
     )
 
@@ -603,8 +611,6 @@ def scrape_product_details(page, product):
 
         check_access(page)
 
-        # Product name
-
         title = safe_text(
             page.locator("#productTitle")
         )
@@ -612,16 +618,12 @@ def scrape_product_details(page, product):
         if title:
             product["Product Name"] = title
 
-        # Brand
-
         brand = safe_text(
             page.locator("#bylineInfo")
         )
 
         if brand:
             product["Brand"] = brand
-
-        # Features
 
         feature_elements = page.locator(
             "#feature-bullets ul li span.a-list-item"
@@ -643,10 +645,7 @@ def scrape_product_details(page, product):
                 features.append(feature)
 
         product["Features"] = " | ".join(features)
-
         product["Description"] = " ".join(features)
-
-        # Rating
 
         rating = safe_text(
             page.locator("#acrPopover")
@@ -655,16 +654,12 @@ def scrape_product_details(page, product):
         if rating:
             product["Rating"] = rating
 
-        # Reviews
-
         reviews = safe_text(
             page.locator("#acrCustomerReviewText")
         )
 
         if reviews:
             product["Review Count"] = reviews
-
-        # Image
 
         image = safe_attribute(
             page.locator("#landingImage"),
@@ -677,7 +672,7 @@ def scrape_product_details(page, product):
         product["Details Status"] = "Success"
 
         logger.info(
-            "Details extracted: %s",
+            "Product details extracted: %s",
             asin
         )
 
@@ -687,7 +682,7 @@ def scrape_product_details(page, product):
     except Exception as error:
 
         logger.warning(
-            "Partial details for %s: %s",
+            "Partial product details for %s: %s",
             asin,
             error
         )
@@ -719,15 +714,11 @@ def export_results(all_products):
         inplace=True
     )
 
-    # CSV export
-
     dataframe.to_csv(
         CSV_FILE,
         index=False,
         encoding="utf-8-sig"
     )
-
-    # Excel export
 
     with pd.ExcelWriter(
         EXCEL_FILE,
@@ -755,8 +746,6 @@ def export_results(all_products):
                 sheet_name=sheet_name,
                 index=False
             )
-
-        # Formatting
 
         for worksheet in writer.book.worksheets:
 
@@ -795,7 +784,7 @@ def export_results(all_products):
     )
 
     logger.info(
-        "Total products: %s",
+        "Total exported products: %s",
         len(dataframe)
     )
 
@@ -812,22 +801,45 @@ def main():
     print(" AMAZON INDIA PRODUCT RESEARCH TOOL")
     print("======================================")
 
-    print(
-        "\nAffiliate ID:",
-        AFFILIATE_TAG
-    )
+    print("\nAffiliate ID:", AFFILIATE_TAG)
 
-    print(
-        "\nEnter multiple categories separated by semicolon."
-    )
+    # -------------------------------------------------
+    # CATEGORY INPUT
+    # -------------------------------------------------
 
-    print(
-        "Example: Wireless Earbuds;Smart Watches;Headphones"
-    )
+    categories_from_env = os.environ.get(
+        "SCRAPER_CATEGORIES",
+        ""
+    ).strip()
 
-    raw_categories = input(
-        "\nEnter categories: "
-    )
+    if categories_from_env:
+
+        raw_categories = categories_from_env
+
+        logger.info(
+            "Categories received from environment."
+        )
+
+    elif IS_CI:
+
+        raise RuntimeError(
+            "SCRAPER_CATEGORIES is missing. "
+            "Start the workflow using Run workflow."
+        )
+
+    else:
+
+        print(
+            "\nEnter multiple categories separated by semicolon."
+        )
+
+        print(
+            "Example: Wireless Earbuds;Smart Watches;Headphones"
+        )
+
+        raw_categories = input(
+            "\nEnter categories: "
+        )
 
     categories = [
         clean_text(category)
@@ -836,65 +848,101 @@ def main():
     ]
 
     if not categories:
+        raise ValueError(
+            "Please provide at least one category."
+        )
 
-        print("Please enter at least one category.")
+    # -------------------------------------------------
+    # PRODUCT COUNT INPUT
+    # -------------------------------------------------
 
-        return
+    target_from_env = os.environ.get(
+        "SCRAPER_TARGET",
+        ""
+    ).strip()
 
-    try:
+    if target_from_env:
+
+        target = int(target_from_env)
+
+    elif IS_CI:
+
+        target = TARGET_PRODUCTS
+
+    else:
 
         target = int(
             input(
-                "\nProducts per category (default 100): "
+                f"\nProducts per category "
+                f"(default {TARGET_PRODUCTS}): "
             ) or TARGET_PRODUCTS
         )
 
-        if target <= 0:
-            raise ValueError
+    if target <= 0:
+        raise ValueError(
+            "Product count must be greater than zero."
+        )
 
-    except ValueError:
+    logger.info(
+        "Categories: %s",
+        categories
+    )
 
-        print("Invalid product count.")
-
-        return
+    logger.info(
+        "Products per category: %s",
+        target
+    )
 
     all_products = []
+    browser = None
 
-    with sync_playwright() as playwright:
+    try:
 
-        browser = playwright.chromium.launch(
-            headless=False
-        )
+        with sync_playwright() as playwright:
 
-        context = browser.new_context(
-            locale="en-IN",
-            viewport={
-                "width": 1366,
-                "height": 900
-            }
-        )
-
-        page = context.new_page()
-
-        try:
-
-            page.goto(
-                AMAZON_BASE_URL,
-                wait_until="domcontentloaded",
-                timeout=60000
+            # Headless in GitHub Actions.
+            # Visible browser when running locally.
+            browser = playwright.chromium.launch(
+                headless=IS_CI
             )
 
-            print(
-                "\nAmazon browser opened."
+            context = browser.new_context(
+                locale="en-IN",
+                viewport={
+                    "width": 1366,
+                    "height": 900
+                }
             )
 
-            print(
-                "Complete any normal consent prompt manually."
-            )
+            page = context.new_page()
 
-            input(
-                "\nPress ENTER to start..."
-            )
+            # -------------------------------------------------
+            # LOCAL BROWSER INITIALIZATION
+            # -------------------------------------------------
+
+            if not IS_CI:
+
+                page.goto(
+                    AMAZON_BASE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=60000
+                )
+
+                print(
+                    "\nAmazon browser opened."
+                )
+
+                print(
+                    "Complete any normal consent prompt manually."
+                )
+
+                input(
+                    "\nPress ENTER to start..."
+                )
+
+            # -------------------------------------------------
+            # PROCESS CATEGORIES
+            # -------------------------------------------------
 
             for category in categories:
 
@@ -922,7 +970,7 @@ def main():
                     )
 
                     print(
-                        product["Product Name"]
+                        product.get("Product Name", "")
                     )
 
                     detailed_product = (
@@ -936,70 +984,102 @@ def main():
                         detailed_product
                     )
 
-                # Save local files and sync the collected products
-                # after each category so progress is not lost.
+                # Save local files after each category.
                 export_results(all_products)
 
+                # Sync newly collected products.
                 try:
-                    uploaded_count = sync_products_to_google_sheet(
-                        all_products
+
+                    uploaded_count = (
+                        sync_products_to_google_sheet(
+                            products
+                        )
                     )
+
                     logger.info(
-                        "Google Sheets sync finished: %s new rows.",
+                        "Google Sheets uploaded %s new rows.",
                         uploaded_count
                     )
+
                 except Exception:
+
                     logger.exception(
-                        "Google Sheets sync failed for this category. "
-                        "Local Excel/CSV exports are still available."
+                        "Google Sheets sync failed. "
+                        "Local exports are still available."
                     )
 
-        except KeyboardInterrupt:
+    except KeyboardInterrupt:
 
-            print(
-                "\nApplication stopped by user."
-            )
+        logger.warning(
+            "Scraping stopped by user."
+        )
 
-        except RuntimeError as error:
+        print(
+            "\nApplication stopped by user."
+        )
 
-            print(
-                "\nAmazon access restriction:",
-                error
-            )
+    except RuntimeError as error:
 
-            print(
-                "Scraper stopped without attempting "
-                "to bypass the restriction."
-            )
+        logger.error(
+            "Amazon access restriction or runtime error: %s",
+            error
+        )
 
-        except Exception as error:
+        print(
+            "\nAmazon access restriction:",
+            error
+        )
 
-            logger.exception(
-                "Application error"
-            )
+        print(
+            "Scraper stopped without attempting to bypass "
+            "the restriction."
+        )
 
-            print(
-                "\nError:",
-                error
-            )
+    except Exception:
 
-        finally:
+        logger.exception(
+            "Application error."
+        )
 
-            if all_products:
-                export_results(all_products)
+        raise
 
-                try:
-                    sync_products_to_google_sheet(all_products)
-                except Exception:
-                    logger.exception(
-                        "Final Google Sheets sync failed. "
-                        "Check credentials and spreadsheet sharing."
+    finally:
+
+        if all_products:
+
+            export_results(all_products)
+
+            # Final sync. Duplicate ASINs are skipped.
+            try:
+
+                uploaded_count = (
+                    sync_products_to_google_sheet(
+                        all_products
                     )
+                )
 
-            browser.close()
+                logger.info(
+                    "Final Google Sheets sync: %s new rows.",
+                    uploaded_count
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "Final Google Sheets sync failed."
+                )
+
+        if browser is not None:
+
+            try:
+                browser.close()
+            except Exception:
+                logger.exception(
+                    "Could not close browser cleanly."
+                )
 
     print("\n======================================")
-    print(" SCRAPING COMPLETED")
+    print(" SCRAPING FINISHED")
     print("======================================")
 
     print(
@@ -1017,6 +1097,10 @@ def main():
         CSV_FILE
     )
 
+
+# =====================================================
+# APPLICATION ENTRY POINT
+# =====================================================
 
 if __name__ == "__main__":
     main()
