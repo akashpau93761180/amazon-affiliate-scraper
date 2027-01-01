@@ -61,6 +61,7 @@ GOOGLE_WORKSHEET_ID = 432452355
 
 GOOGLE_SHEET_HEADERS = [
     "ProductId",
+    "ASIN",
     "ProductName",
     "Price",
     "Category",
@@ -164,13 +165,6 @@ def create_output_directory():
 # =====================================================
 
 def connect_google_sheet():
-    """
-    GitHub Actions:
-        Uses GOOGLE_SERVICE_ACCOUNT_JSON secret.
-
-    Local computer:
-        Uses credentials.json.
-    """
 
     credentials_json = os.environ.get(
         "GOOGLE_SERVICE_ACCOUNT_JSON",
@@ -250,13 +244,11 @@ def extract_asin(value):
     return ""
 
 
-def sync_products_to_google_sheet(products):
+# =====================================================
+# GOOGLE SHEETS HEADER VALIDATION
+# =====================================================
 
-    if not products:
-        logger.info("No products to sync.")
-        return 0
-
-    worksheet = connect_google_sheet()
+def validate_sheet_headers(worksheet):
 
     headers = worksheet.row_values(1)
 
@@ -269,39 +261,91 @@ def sync_products_to_google_sheet(products):
             range_name="A1"
         )
 
-    elif "ProductUrl" not in headers:
+        return headers
 
-        headers.append("ProductUrl")
+    missing_headers = [
+        header
+        for header in GOOGLE_SHEET_HEADERS
+        if header not in headers
+    ]
+
+    if missing_headers:
+
+        logger.info(
+            "Adding missing Google Sheet headers: %s",
+            missing_headers
+        )
+
+        headers.extend(missing_headers)
 
         worksheet.update(
             values=[headers],
             range_name="A1"
         )
 
+    return headers
+
+
+# =====================================================
+# GOOGLE SHEETS SYNC
+# =====================================================
+
+def sync_products_to_google_sheet(products):
+
+    if not products:
+
+        logger.info("No products to sync.")
+
+        return 0
+
+    worksheet = connect_google_sheet()
+
+    headers = validate_sheet_headers(
+        worksheet
+    )
+
     existing_records = worksheet.get_all_records()
 
-    existing_asins = set()
+    existing_asins = {}
+
     max_product_id = 0
 
-    for record in existing_records:
+    # -------------------------------------------------
+    # LOAD EXISTING PRODUCTS
+    # -------------------------------------------------
+
+    for row_number, record in enumerate(
+        existing_records,
+        start=2
+    ):
 
         asin = (
-            extract_asin(record.get("ProductUrl"))
+            extract_asin(record.get("ASIN"))
+            or extract_asin(record.get("ProductUrl"))
             or extract_asin(record.get("AffiliateUrl"))
         )
 
         if asin:
-            existing_asins.add(asin)
+
+            existing_asins[asin] = row_number
 
         try:
+
             max_product_id = max(
                 max_product_id,
                 int(record.get("ProductId") or 0)
             )
+
         except (TypeError, ValueError):
             pass
 
     rows_to_append = []
+
+    updated_count = 0
+
+    # -------------------------------------------------
+    # PROCESS PRODUCTS
+    # -------------------------------------------------
 
     for product in products:
 
@@ -313,17 +357,12 @@ def sync_products_to_google_sheet(products):
             r"[A-Z0-9]{10}",
             asin
         ):
+
             logger.warning(
-                "Skipping product with invalid ASIN: %s",
+                "Skipping invalid ASIN: %s",
                 product.get("Product Name", "")
             )
-            continue
 
-        if asin in existing_asins:
-            logger.info(
-                "Duplicate product skipped: %s",
-                asin
-            )
             continue
 
         product_url = (
@@ -336,57 +375,174 @@ def sync_products_to_google_sheet(products):
             or generate_affiliate_link(asin)
         )
 
-        max_product_id += 1
-
-        row_data = {
-            "ProductId": max_product_id,
-            "ProductName": product.get("Product Name", ""),
-            "Price": "",
-            "Category": product.get("Category", ""),
-            "Keyword": product.get("Category", ""),
-            "AffiliateUrl": affiliate_url,
-            "ImageUrl": product.get("Image URL", ""),
-            "Description": (
-                product.get("Description", "")
-                or product.get("Features", "")
-            ),
-            "IsActive": True,
-            "LastPosted": "",
-            "Priority": "",
-            "PostingCount": 0,
-            "Rating": product.get("Rating", ""),
-            "ReviewCount": product.get("Review Count", ""),
-            "PriceUpdatedAt": "",
-            "Tags": "",
-            "ProductUrl": product_url
-        }
-
-        rows_to_append.append([
-            row_data.get(header, "")
-            for header in headers
-        ])
-
-        existing_asins.add(asin)
-
-    if not rows_to_append:
-
-        logger.info(
-            "Google Sheets is already up to date."
+        description = (
+            product.get("Description", "")
+            or product.get("Features", "")
         )
 
-        return 0
+        # -------------------------------------------------
+        # EXISTING PRODUCT
+        # -------------------------------------------------
 
-    worksheet.append_rows(
-        rows_to_append,
-        value_input_option="USER_ENTERED"
-    )
+        if asin in existing_asins:
+
+            row_number = existing_asins[asin]
+
+            existing_record = existing_records[
+                row_number - 2
+            ]
+
+            row_data = {
+                "ProductId": existing_record.get("ProductId", ""),
+                "ASIN": asin,
+
+                "ProductName": (
+                    product.get("Product Name")
+                    or existing_record.get("ProductName", "")
+                ),
+
+                "Price": existing_record.get("Price", ""),
+
+                "Category": (
+                    product.get("Category")
+                    or existing_record.get("Category", "")
+                ),
+
+                "Keyword": (
+                    product.get("Category")
+                    or existing_record.get("Keyword", "")
+                ),
+
+                "AffiliateUrl": (
+                    affiliate_url
+                    or existing_record.get("AffiliateUrl", "")
+                ),
+
+                "ImageUrl": (
+                    product.get("Image URL")
+                    or existing_record.get("ImageUrl", "")
+                ),
+
+                "Description": (
+                    description
+                    or existing_record.get("Description", "")
+                ),
+
+                "IsActive": True,
+
+                "LastPosted": existing_record.get("LastPosted", ""),
+
+                "Priority": existing_record.get("Priority", ""),
+
+                "PostingCount": existing_record.get("PostingCount", 0),
+
+                "Rating": (
+                    product.get("Rating")
+                    or existing_record.get("Rating", "")
+                ),
+
+                "ReviewCount": (
+                    product.get("Review Count")
+                    or existing_record.get("ReviewCount", "")
+                ),
+
+                "PriceUpdatedAt": existing_record.get("PriceUpdatedAt", ""),
+
+                "Tags": existing_record.get("Tags", ""),
+
+                "ProductUrl": (
+                    product_url
+                    or existing_record.get("ProductUrl", "")
+                )
+            }
+
+            row_values = [
+                row_data.get(header, "")
+                for header in headers
+            ]
+
+            end_column = gspread.utils.rowcol_to_a1(
+                row_number,
+                len(headers)
+            )
+
+            worksheet.update(
+                values=[row_values],
+                range_name=f"A{row_number}:{end_column}"
+            )
+
+            updated_count += 1
+
+            logger.info(
+                "Updated existing product: %s | Row: %s",
+                asin,
+                row_number
+            )
+
+        # -------------------------------------------------
+        # NEW PRODUCT
+        # -------------------------------------------------
+
+        else:
+
+            max_product_id += 1
+
+            row_data = {
+                "ProductId": max_product_id,
+                "ASIN": asin,
+                "ProductName": product.get("Product Name", ""),
+                "Price": "",
+                "Category": product.get("Category", ""),
+                "Keyword": product.get("Category", ""),
+                "AffiliateUrl": affiliate_url,
+                "ImageUrl": product.get("Image URL", ""),
+                "Description": description,
+                "IsActive": True,
+                "LastPosted": "",
+                "Priority": "",
+                "PostingCount": 0,
+                "Rating": product.get("Rating", ""),
+                "ReviewCount": product.get("Review Count", ""),
+                "PriceUpdatedAt": "",
+                "Tags": "",
+                "ProductUrl": product_url
+            }
+
+            row_values = [
+                row_data.get(header, "")
+                for header in headers
+            ]
+
+            rows_to_append.append(
+                row_values
+            )
+
+            logger.info(
+                "New product identified: %s",
+                asin
+            )
+
+            # Avoid duplicates within the same batch.
+            existing_asins[asin] = -1
+
+    # -------------------------------------------------
+    # APPEND NEW PRODUCTS
+    # -------------------------------------------------
+
+    if rows_to_append:
+
+        worksheet.append_rows(
+            rows_to_append,
+            value_input_option="USER_ENTERED"
+        )
 
     logger.info(
-        "Uploaded %s new products to Google Sheets.",
-        len(rows_to_append)
+        "Google Sheets sync completed. New: %s | Updated: %s",
+        len(rows_to_append),
+        updated_count
     )
 
-    return len(rows_to_append)
+    return len(rows_to_append) + updated_count
 
 
 # =====================================================
@@ -401,15 +557,19 @@ def check_access(page):
         "captcha" in current_url
         or "validatecaptcha" in current_url
     ):
+
         raise RuntimeError(
             "Amazon CAPTCHA detected. Scraping stopped."
         )
 
     try:
+
         body = page.locator("body").inner_text(
             timeout=5000
         ).lower()
+
     except Exception:
+
         body = ""
 
     restricted_messages = [
@@ -423,6 +583,7 @@ def check_access(page):
     for message in restricted_messages:
 
         if message in body:
+
             raise RuntimeError(
                 f"Amazon access restriction detected: {message}"
             )
@@ -701,12 +862,18 @@ def scrape_product_details(page, product):
 def export_results(all_products):
 
     if not all_products:
-        logger.warning("No products to export.")
+
+        logger.warning(
+            "No products to export."
+        )
+
         return
 
     create_output_directory()
 
-    dataframe = pd.DataFrame(all_products)
+    dataframe = pd.DataFrame(
+        all_products
+    )
 
     dataframe.drop_duplicates(
         subset=["ASIN"],
@@ -848,6 +1015,7 @@ def main():
     ]
 
     if not categories:
+
         raise ValueError(
             "Please provide at least one category."
         )
@@ -879,6 +1047,7 @@ def main():
         )
 
     if target <= 0:
+
         raise ValueError(
             "Product count must be greater than zero."
         )
@@ -894,14 +1063,13 @@ def main():
     )
 
     all_products = []
+
     browser = None
 
     try:
 
         with sync_playwright() as playwright:
 
-            # Headless in GitHub Actions.
-            # Visible browser when running locally.
             browser = playwright.chromium.launch(
                 headless=IS_CI
             )
@@ -984,21 +1152,20 @@ def main():
                         detailed_product
                     )
 
-                # Save local files after each category.
-                export_results(all_products)
+                export_results(
+                    all_products
+                )
 
-                # Sync newly collected products.
+                # Sync detailed products, not search-only products.
                 try:
 
-                    uploaded_count = (
-                        sync_products_to_google_sheet(
-                            products
-                        )
+                    sync_result = sync_products_to_google_sheet(
+                        products
                     )
 
                     logger.info(
-                        "Google Sheets uploaded %s new rows.",
-                        uploaded_count
+                        "Google Sheets sync completed: %s records.",
+                        sync_result
                     )
 
                 except Exception:
@@ -1047,20 +1214,19 @@ def main():
 
         if all_products:
 
-            export_results(all_products)
+            export_results(
+                all_products
+            )
 
-            # Final sync. Duplicate ASINs are skipped.
             try:
 
-                uploaded_count = (
-                    sync_products_to_google_sheet(
-                        all_products
-                    )
+                sync_result = sync_products_to_google_sheet(
+                    all_products
                 )
 
                 logger.info(
-                    "Final Google Sheets sync: %s new rows.",
-                    uploaded_count
+                    "Final Google Sheets sync: %s records.",
+                    sync_result
                 )
 
             except Exception:
@@ -1072,8 +1238,11 @@ def main():
         if browser is not None:
 
             try:
+
                 browser.close()
+
             except Exception:
+
                 logger.exception(
                     "Could not close browser cleanly."
                 )
