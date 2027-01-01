@@ -23,7 +23,7 @@ from playwright.sync_api import (
 AMAZON_BASE_URL = "https://www.amazon.in"
 AFFILIATE_TAG = "kriash111-21"
 
-TARGET_PRODUCTS = 100
+TARGET_PRODUCTS = 50
 MAX_SEARCH_PAGES = 15
 
 SEARCH_DELAY = 4
