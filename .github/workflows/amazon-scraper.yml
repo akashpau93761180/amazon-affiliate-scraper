@@ -3,19 +3,19 @@ name: Amazon India Product Research
 
 on:
   schedule:
+    # Daily at 3:00 AM IST (21:30 UTC previous day)
     - cron: '30 21 * * *'
 
   workflow_dispatch:
     inputs:
       categories:
-        description: 'Categories separated by semicolons (blank = all 30 categories)'
+        description: 'Categories separated by semicolons (leave blank for all)'
         required: false
         type: string
-
       products_per_category:
         description: 'Maximum products per category'
         required: false
-        default: '50'
+        default: '15'
         type: string
 
 permissions:
@@ -35,38 +35,36 @@ jobs:
 
       SCRAPER_CATEGORIES: ${{ inputs.categories || 'Clothing & Accessories;Appliances;Car & Motorbike;Baby;Beauty;Books;Movies & TV Shows;Electronics;Furniture;Gift Cards;Gourmet & Specialty Foods;Health & Personal Care;Home & Kitchen;Industrial & Scientific;Jewellery;Kindle Store;Lawn & Garden;Luggage & Bags;Luxury Beauty;Music;Musical Instruments;Office Products;Amazon Pantry;Computers & Accessories;Pet Supplies;Shoes & Handbags;Software;Sports, Fitness & Outdoors;Toys & Games;Video Games;Watches' }}
 
-      SCRAPER_TARGET: ${{ inputs.products_per_category || '50' }}
+      SCRAPER_TARGET: ${{ inputs.products_per_category || '15' }}
 
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: 'pip'
+          cache: pip
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
-      - name: Install Chromium and dependencies
-        run: python -m playwright install --with-deps chromium
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
 
-      - name: Run scraper
+      - name: Run Amazon scraper
         run: python main.py
 
-      - name: Upload results
+      - name: Upload scraper output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: amazon-product-research-${{ github.run_number }}
+          name: amazon-scraper-output
           path: |
             output/
             scraper.log
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14
