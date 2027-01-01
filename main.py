@@ -15,19 +15,25 @@ from playwright.sync_api import (
     TimeoutError as PlaywrightTimeoutError
 )
 
-
 # =====================================================
 # CONFIGURATION
 # =====================================================
 
 AMAZON_BASE_URL = "https://www.amazon.in"
+AMAZON_DEALS_URL = "https://www.amazon.in/gp/goldbox"
+
 AFFILIATE_TAG = "kriash111-21"
 
 TARGET_PRODUCTS = 50
 MAX_SEARCH_PAGES = 15
 
 SEARCH_DELAY = 4
-DETAIL_DELAY = 3
+DETAIL_DELAY = 2
+
+# Daily Deals page scrolling
+MAX_DEALS_SCROLLS = 12
+DEALS_SCROLL_DELAY = 2
+MAX_DAILY_DEALS = 300
 
 OUTPUT_DIRECTORY = "output"
 
@@ -43,7 +49,6 @@ CSV_FILE = os.path.join(
 
 IS_CI = os.environ.get("CI", "").lower() == "true"
 
-
 # =====================================================
 # GOOGLE SHEETS CONFIGURATION
 # =====================================================
@@ -58,6 +63,8 @@ GOOGLE_SPREADSHEET_ID = (
 )
 
 GOOGLE_WORKSHEET_ID = 432452355
+
+DAILY_DEALS_WORKSHEET_NAME = "Daily Deals"
 
 GOOGLE_SHEET_HEADERS = [
     "ProductId",
@@ -79,7 +86,6 @@ GOOGLE_SHEET_HEADERS = [
     "Tags",
     "ProductUrl"
 ]
-
 
 # =====================================================
 # LOGGING
@@ -160,64 +166,6 @@ def create_output_directory():
     )
 
 
-# =====================================================
-# GOOGLE SHEETS CONNECTION
-# =====================================================
-
-def connect_google_sheet():
-
-    credentials_json = os.environ.get(
-        "GOOGLE_SERVICE_ACCOUNT_JSON",
-        ""
-    ).strip()
-
-    if credentials_json:
-
-        try:
-            service_account_info = json.loads(
-                credentials_json
-            )
-
-            client = gspread.service_account_from_dict(
-                service_account_info
-            )
-
-        except json.JSONDecodeError as error:
-
-            raise RuntimeError(
-                "GOOGLE_SERVICE_ACCOUNT_JSON contains invalid JSON."
-            ) from error
-
-    elif os.path.isfile(GOOGLE_CREDENTIALS_FILE):
-
-        client = gspread.service_account(
-            filename=GOOGLE_CREDENTIALS_FILE
-        )
-
-    else:
-
-        raise FileNotFoundError(
-            "Google credentials not found. Configure "
-            "GOOGLE_SERVICE_ACCOUNT_JSON in GitHub Secrets "
-            "or provide credentials.json locally."
-        )
-
-    spreadsheet = client.open_by_key(
-        GOOGLE_SPREADSHEET_ID
-    )
-
-    worksheet = spreadsheet.get_worksheet_by_id(
-        GOOGLE_WORKSHEET_ID
-    )
-
-    if worksheet is None:
-        raise RuntimeError(
-            "Google worksheet not found. Verify the worksheet gid."
-        )
-
-    return worksheet
-
-
 def extract_asin(value):
 
     if not value:
@@ -242,6 +190,104 @@ def extract_asin(value):
         return value.upper()
 
     return ""
+
+
+def extract_price(value):
+
+    if not value:
+        return ""
+
+    value = clean_text(value)
+
+    match = re.search(
+        r"(?:₹|Rs\.?\s*)[\d,]+(?:\.\d{1,2})?",
+        value,
+        re.IGNORECASE
+    )
+
+    return match.group(0) if match else ""
+
+
+# =====================================================
+# GOOGLE SHEETS CONNECTION
+# =====================================================
+
+def connect_google_client():
+
+    credentials_json = os.environ.get(
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        ""
+    ).strip()
+
+    if credentials_json:
+
+        try:
+            service_account_info = json.loads(
+                credentials_json
+            )
+
+            return gspread.service_account_from_dict(
+                service_account_info
+            )
+
+        except json.JSONDecodeError as error:
+
+            raise RuntimeError(
+                "GOOGLE_SERVICE_ACCOUNT_JSON contains invalid JSON."
+            ) from error
+
+    elif os.path.isfile(GOOGLE_CREDENTIALS_FILE):
+
+        return gspread.service_account(
+            filename=GOOGLE_CREDENTIALS_FILE
+        )
+
+    raise FileNotFoundError(
+        "Google credentials not found."
+    )
+
+
+def connect_google_sheet():
+
+    client = connect_google_client()
+
+    spreadsheet = client.open_by_key(
+        GOOGLE_SPREADSHEET_ID
+    )
+
+    worksheet = spreadsheet.get_worksheet_by_id(
+        GOOGLE_WORKSHEET_ID
+    )
+
+    if worksheet is None:
+
+        raise RuntimeError(
+            "Main Google worksheet not found. "
+            "Verify GOOGLE_WORKSHEET_ID."
+        )
+
+    return spreadsheet, worksheet
+
+
+def get_daily_deals_worksheet(spreadsheet):
+
+    try:
+
+        return spreadsheet.worksheet(
+            DAILY_DEALS_WORKSHEET_NAME
+        )
+
+    except gspread.WorksheetNotFound:
+
+        logger.info(
+            "Daily Deals worksheet not found. Creating it."
+        )
+
+        return spreadsheet.add_worksheet(
+            title=DAILY_DEALS_WORKSHEET_NAME,
+            rows=1000,
+            cols=len(GOOGLE_SHEET_HEADERS)
+        )
 
 
 # =====================================================
@@ -271,11 +317,6 @@ def validate_sheet_headers(worksheet):
 
     if missing_headers:
 
-        logger.info(
-            "Adding missing Google Sheet headers: %s",
-            missing_headers
-        )
-
         headers.extend(missing_headers)
 
         worksheet.update(
@@ -287,18 +328,16 @@ def validate_sheet_headers(worksheet):
 
 
 # =====================================================
-# GOOGLE SHEETS SYNC
+# GOOGLE SHEETS PRODUCT SYNC
 # =====================================================
 
 def sync_products_to_google_sheet(products):
 
     if not products:
-
-        logger.info("No products to sync.")
-
+        logger.info("No category products to sync.")
         return 0
 
-    worksheet = connect_google_sheet()
+    spreadsheet, worksheet = connect_google_sheet()
 
     headers = validate_sheet_headers(
         worksheet
@@ -307,12 +346,7 @@ def sync_products_to_google_sheet(products):
     existing_records = worksheet.get_all_records()
 
     existing_asins = {}
-
     max_product_id = 0
-
-    # -------------------------------------------------
-    # LOAD EXISTING PRODUCTS
-    # -------------------------------------------------
 
     for row_number, record in enumerate(
         existing_records,
@@ -325,45 +359,31 @@ def sync_products_to_google_sheet(products):
             or extract_asin(record.get("AffiliateUrl"))
         )
 
-        if asin:
-
+        if asin and asin not in existing_asins:
             existing_asins[asin] = row_number
 
         try:
-
             max_product_id = max(
                 max_product_id,
                 int(record.get("ProductId") or 0)
             )
-
         except (TypeError, ValueError):
             pass
 
     rows_to_append = []
-
-    updated_count = 0
-
-    # -------------------------------------------------
-    # PROCESS PRODUCTS
-    # -------------------------------------------------
+    updates = []
+    processed_asins = set()
 
     for product in products:
 
-        asin = str(
-            product.get("ASIN", "")
-        ).strip().upper()
+        asin = extract_asin(
+            product.get("ASIN")
+        )
 
-        if not re.fullmatch(
-            r"[A-Z0-9]{10}",
-            asin
-        ):
-
-            logger.warning(
-                "Skipping invalid ASIN: %s",
-                product.get("Product Name", "")
-            )
-
+        if not asin or asin in processed_asins:
             continue
+
+        processed_asins.add(asin)
 
         product_url = (
             product.get("Product URL")
@@ -376,17 +396,14 @@ def sync_products_to_google_sheet(products):
         )
 
         description = (
-            product.get("Description", "")
-            or product.get("Features", "")
+            product.get("Description")
+            or product.get("Features")
+            or ""
         )
 
-        # -------------------------------------------------
-        # EXISTING PRODUCT
-        # -------------------------------------------------
+        row_number = existing_asins.get(asin)
 
-        if asin in existing_asins:
-
-            row_number = existing_asins[asin]
+        if row_number:
 
             existing_record = existing_records[
                 row_number - 2
@@ -401,7 +418,10 @@ def sync_products_to_google_sheet(products):
                     or existing_record.get("ProductName", "")
                 ),
 
-                "Price": existing_record.get("Price", ""),
+                "Price": (
+                    product.get("Price")
+                    or existing_record.get("Price", "")
+                ),
 
                 "Category": (
                     product.get("Category")
@@ -413,10 +433,7 @@ def sync_products_to_google_sheet(products):
                     or existing_record.get("Keyword", "")
                 ),
 
-                "AffiliateUrl": (
-                    affiliate_url
-                    or existing_record.get("AffiliateUrl", "")
-                ),
+                "AffiliateUrl": affiliate_url,
 
                 "ImageUrl": (
                     product.get("Image URL")
@@ -429,11 +446,8 @@ def sync_products_to_google_sheet(products):
                 ),
 
                 "IsActive": True,
-
                 "LastPosted": existing_record.get("LastPosted", ""),
-
                 "Priority": existing_record.get("Priority", ""),
-
                 "PostingCount": existing_record.get("PostingCount", 0),
 
                 "Rating": (
@@ -446,14 +460,14 @@ def sync_products_to_google_sheet(products):
                     or existing_record.get("ReviewCount", "")
                 ),
 
-                "PriceUpdatedAt": existing_record.get("PriceUpdatedAt", ""),
+                "PriceUpdatedAt": (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if product.get("Price")
+                    else existing_record.get("PriceUpdatedAt", "")
+                ),
 
                 "Tags": existing_record.get("Tags", ""),
-
-                "ProductUrl": (
-                    product_url
-                    or existing_record.get("ProductUrl", "")
-                )
+                "ProductUrl": product_url
             }
 
             row_values = [
@@ -466,22 +480,10 @@ def sync_products_to_google_sheet(products):
                 len(headers)
             )
 
-            worksheet.update(
-                values=[row_values],
-                range_name=f"A{row_number}:{end_column}"
-            )
-
-            updated_count += 1
-
-            logger.info(
-                "Updated existing product: %s | Row: %s",
-                asin,
-                row_number
-            )
-
-        # -------------------------------------------------
-        # NEW PRODUCT
-        # -------------------------------------------------
+            updates.append({
+                "range": f"A{row_number}:{end_column}",
+                "values": [row_values]
+            })
 
         else:
 
@@ -491,7 +493,7 @@ def sync_products_to_google_sheet(products):
                 "ProductId": max_product_id,
                 "ASIN": asin,
                 "ProductName": product.get("Product Name", ""),
-                "Price": "",
+                "Price": product.get("Price", ""),
                 "Category": product.get("Category", ""),
                 "Keyword": product.get("Category", ""),
                 "AffiliateUrl": affiliate_url,
@@ -503,31 +505,26 @@ def sync_products_to_google_sheet(products):
                 "PostingCount": 0,
                 "Rating": product.get("Rating", ""),
                 "ReviewCount": product.get("Review Count", ""),
-                "PriceUpdatedAt": "",
+                "PriceUpdatedAt": (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if product.get("Price")
+                    else ""
+                ),
                 "Tags": "",
                 "ProductUrl": product_url
             }
 
-            row_values = [
+            rows_to_append.append([
                 row_data.get(header, "")
                 for header in headers
-            ]
+            ])
 
-            rows_to_append.append(
-                row_values
-            )
+    if updates:
 
-            logger.info(
-                "New product identified: %s",
-                asin
-            )
-
-            # Avoid duplicates within the same batch.
-            existing_asins[asin] = -1
-
-    # -------------------------------------------------
-    # APPEND NEW PRODUCTS
-    # -------------------------------------------------
+        worksheet.batch_update(
+            updates,
+            value_input_option="USER_ENTERED"
+        )
 
     if rows_to_append:
 
@@ -537,12 +534,123 @@ def sync_products_to_google_sheet(products):
         )
 
     logger.info(
-        "Google Sheets sync completed. New: %s | Updated: %s",
+        "Main sheet sync: New=%s Updated=%s",
         len(rows_to_append),
-        updated_count
+        len(updates)
     )
 
-    return len(rows_to_append) + updated_count
+    return len(rows_to_append) + len(updates)
+
+
+# =====================================================
+# DAILY DEALS GOOGLE SHEET SYNC
+# =====================================================
+
+def sync_daily_deals_to_google_sheet(deals):
+
+    if not deals:
+
+        logger.warning(
+            "No Daily Deals found. Existing sheet data preserved."
+        )
+
+        return 0
+
+    # Remove duplicate ASINs before replacing sheet data.
+    unique_deals = {}
+    for deal in deals:
+
+        asin = extract_asin(
+            deal.get("ASIN")
+        )
+
+        if asin and asin not in unique_deals:
+            unique_deals[asin] = deal
+
+    deals = list(unique_deals.values())
+
+    if not deals:
+        logger.warning("No valid Daily Deals ASINs found.")
+        return 0
+
+    spreadsheet, _ = connect_google_sheet()
+
+    worksheet = get_daily_deals_worksheet(
+        spreadsheet
+    )
+
+    headers = validate_sheet_headers(
+        worksheet
+    )
+
+    rows = []
+
+    for index, deal in enumerate(deals, start=1):
+
+        asin = extract_asin(
+            deal.get("ASIN")
+        )
+
+        row_data = {
+            "ProductId": index,
+            "ASIN": asin,
+            "ProductName": deal.get("Product Name", ""),
+            "Price": deal.get("Price", ""),
+            "Category": deal.get("Category", "Daily Deals"),
+            "Keyword": "Amazon Daily Deals",
+            "AffiliateUrl": (
+                deal.get("Affiliate Link")
+                or generate_affiliate_link(asin)
+            ),
+            "ImageUrl": deal.get("Image URL", ""),
+            "Description": (
+                deal.get("Description")
+                or deal.get("Features")
+                or ""
+            ),
+            "IsActive": True,
+            "LastPosted": "",
+            "Priority": "",
+            "PostingCount": 0,
+            "Rating": deal.get("Rating", ""),
+            "ReviewCount": deal.get("Review Count", ""),
+            "PriceUpdatedAt": datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
+            "Tags": "Daily Deal",
+            "ProductUrl": (
+                deal.get("Product URL")
+                or f"{AMAZON_BASE_URL}/dp/{asin}/"
+            )
+        }
+
+        rows.append([
+            row_data.get(header, "")
+            for header in headers
+        ])
+
+    # IMPORTANT:
+    # Clear old data only after new deals have been collected.
+    last_row = worksheet.row_count
+
+    if last_row > 1:
+
+        worksheet.batch_clear([
+            f"A2:{gspread.utils.rowcol_to_a1(last_row, len(headers))}"
+        ])
+
+    worksheet.update(
+        values=rows,
+        range_name=f"A2:{gspread.utils.rowcol_to_a1(len(rows) + 1, len(headers))}",
+        value_input_option="USER_ENTERED"
+    )
+
+    logger.info(
+        "Daily Deals sheet replaced successfully. Total deals: %s",
+        len(rows)
+    )
+
+    return len(rows)
 
 
 # =====================================================
@@ -569,7 +677,6 @@ def check_access(page):
         ).lower()
 
     except Exception:
-
         body = ""
 
     restricted_messages = [
@@ -590,22 +697,16 @@ def check_access(page):
 
 
 # =====================================================
-# SEARCH AMAZON PRODUCTS
+# AMAZON SEARCH PRODUCTS
 # =====================================================
 
 def search_products(page, category, target_count):
 
-    logger.info(
-        "Searching category: %s",
-        category
-    )
+    logger.info("Searching category: %s", category)
 
     products = {}
 
-    for page_number in range(
-        1,
-        MAX_SEARCH_PAGES + 1
-    ):
+    for page_number in range(1, MAX_SEARCH_PAGES + 1):
 
         if len(products) >= target_count:
             break
@@ -614,11 +715,6 @@ def search_products(page, category, target_count):
             f"{AMAZON_BASE_URL}/s?"
             f"k={category.replace(' ', '+')}"
             f"&page={page_number}"
-        )
-
-        logger.info(
-            "Opening search page %s",
-            page_number
         )
 
         try:
@@ -637,33 +733,15 @@ def search_products(page, category, target_count):
                 '[data-component-type="s-search-result"]'
             )
 
-            card_count = cards.count()
-
-            logger.info(
-                "Product cards found: %s",
-                card_count
-            )
-
-            for index in range(card_count):
+            for index in range(cards.count()):
 
                 card = cards.nth(index)
 
-                asin = card.get_attribute(
-                    "data-asin"
+                asin = extract_asin(
+                    card.get_attribute("data-asin")
                 )
 
-                if not asin:
-                    continue
-
-                asin = asin.upper()
-
-                if not re.fullmatch(
-                    r"[A-Z0-9]{10}",
-                    asin
-                ):
-                    continue
-
-                if asin in products:
+                if not asin or asin in products:
                     continue
 
                 title = safe_text(
@@ -683,8 +761,13 @@ def search_products(page, category, target_count):
 
                 review_count = safe_text(
                     card.locator(
-                        'a[href*="customerReviews"] '
-                        'span.a-size-base'
+                        'a[href*="customerReviews"] span.a-size-base'
+                    )
+                )
+
+                price = safe_text(
+                    card.locator(
+                        "span.a-price span.a-offscreen"
                     )
                 )
 
@@ -695,15 +778,12 @@ def search_products(page, category, target_count):
                     "Brand": "",
                     "Description": "",
                     "Features": "",
+                    "Price": extract_price(price),
                     "Rating": rating,
                     "Review Count": review_count,
                     "Image URL": image,
-                    "Product URL": (
-                        f"{AMAZON_BASE_URL}/dp/{asin}/"
-                    ),
-                    "Affiliate Link": (
-                        generate_affiliate_link(asin)
-                    ),
+                    "Product URL": f"{AMAZON_BASE_URL}/dp/{asin}/",
+                    "Affiliate Link": generate_affiliate_link(asin),
                     "Details Status": "Pending",
                     "Scraped At": datetime.now().strftime(
                         "%Y-%m-%d %H:%M:%S"
@@ -714,7 +794,8 @@ def search_products(page, category, target_count):
                     break
 
             logger.info(
-                "Collected %s of %s products",
+                "%s: collected %s / %s",
+                category,
                 len(products),
                 target_count
             )
@@ -731,11 +812,11 @@ def search_products(page, category, target_count):
         except RuntimeError:
             raise
 
-        except Exception as error:
+        except Exception:
 
-            logger.error(
-                "Search error: %s",
-                error
+            logger.exception(
+                "Search error in category %s",
+                category
             )
 
             break
@@ -751,19 +832,10 @@ def scrape_product_details(page, product):
 
     asin = product["ASIN"]
 
-    product_url = (
-        f"{AMAZON_BASE_URL}/dp/{asin}/"
-    )
-
-    logger.info(
-        "Extracting product details: %s",
-        asin
-    )
-
     try:
 
         page.goto(
-            product_url,
+            f"{AMAZON_BASE_URL}/dp/{asin}/",
             wait_until="domcontentloaded",
             timeout=60000
         )
@@ -830,12 +902,16 @@ def scrape_product_details(page, product):
         if image:
             product["Image URL"] = image
 
-        product["Details Status"] = "Success"
-
-        logger.info(
-            "Product details extracted: %s",
-            asin
+        price = safe_text(
+            page.locator(
+                "span.a-price span.a-offscreen"
+            )
         )
+
+        if price:
+            product["Price"] = extract_price(price)
+
+        product["Details Status"] = "Success"
 
     except RuntimeError:
         raise
@@ -843,7 +919,7 @@ def scrape_product_details(page, product):
     except Exception as error:
 
         logger.warning(
-            "Partial product details for %s: %s",
+            "Partial details for %s: %s",
             asin,
             error
         )
@@ -856,61 +932,268 @@ def scrape_product_details(page, product):
 
 
 # =====================================================
+# AMAZON DAILY DEALS SCRAPER
+# =====================================================
+
+def scrape_daily_deals(page):
+
+    logger.info("Opening Amazon Daily Deals page.")
+
+    deals = {}
+
+    try:
+
+        page.goto(
+            AMAZON_DEALS_URL,
+            wait_until="domcontentloaded",
+            timeout=60000
+        )
+
+        page.wait_for_timeout(3000)
+
+        check_access(page)
+
+        previous_count = 0
+
+        for scroll_number in range(
+            MAX_DEALS_SCROLLS
+        ):
+
+            check_access(page)
+
+            # Common Amazon deal card selectors.
+            cards = page.locator(
+                '[data-testid="deal-card"], '
+                '.DealGridItem, '
+                '[data-deal-id], '
+                '[data-testid*="deal"]'
+            )
+
+            for index in range(cards.count()):
+
+                card = cards.nth(index)
+
+                # ASIN can be inside a link or card attribute.
+                asin = extract_asin(
+                    card.get_attribute("data-asin")
+                )
+
+                if not asin:
+
+                    links = card.locator(
+                        'a[href*="/dp/"], '
+                        'a[href*="/gp/product/"]'
+                    )
+
+                    for link_index in range(
+                        links.count()
+                    ):
+
+                        asin = extract_asin(
+                            safe_attribute(
+                                links.nth(link_index),
+                                "href"
+                            )
+                        )
+
+                        if asin:
+                            break
+
+                if not asin or asin in deals:
+                    continue
+
+                title = safe_text(
+                    card.locator(
+                        '[data-testid*="title"], '
+                        '.DealContent h2, '
+                        'a[aria-label]'
+                    )
+                )
+
+                if not title:
+
+                    title = safe_text(
+                        card.locator("img")
+                    )
+
+                image = safe_attribute(
+                    card.locator("img"),
+                    "src"
+                )
+
+                price = safe_text(
+                    card.locator(
+                        "span.a-price span.a-offscreen"
+                    )
+                )
+
+                rating = safe_text(
+                    card.locator(
+                        'span[aria-label*="out of 5 stars"]'
+                    )
+                )
+
+                review_count = safe_text(
+                    card.locator(
+                        'a[href*="customerReviews"] span'
+                    )
+                )
+
+                deal_text = safe_text(card)
+
+                if not title:
+
+                    title = (
+                        safe_attribute(
+                            card.locator("img"),
+                            "alt"
+                        )
+                    )
+
+                deals[asin] = {
+                    "Category": "Daily Deals",
+                    "ASIN": asin,
+                    "Product Name": title,
+                    "Brand": "",
+                    "Description": deal_text[:1000],
+                    "Features": deal_text[:1000],
+                    "Price": extract_price(price),
+                    "Rating": rating,
+                    "Review Count": review_count,
+                    "Image URL": image,
+                    "Product URL": f"{AMAZON_BASE_URL}/dp/{asin}/",
+                    "Affiliate Link": generate_affiliate_link(asin),
+                    "Details Status": "Deal Page",
+                    "Scraped At": datetime.now().strftime(
+                        "%Y-%m-%d %H:%M:%S"
+                    )
+                }
+
+                if len(deals) >= MAX_DAILY_DEALS:
+                    break
+
+            logger.info(
+                "Daily Deals scroll %s: %s products",
+                scroll_number + 1,
+                len(deals)
+            )
+
+            if len(deals) >= MAX_DAILY_DEALS:
+                break
+
+            if len(deals) == previous_count:
+                # Continue scrolling to allow lazy loading.
+                pass
+
+            previous_count = len(deals)
+
+            page.evaluate(
+                "window.scrollTo(0, document.body.scrollHeight)"
+            )
+
+            page.wait_for_timeout(
+                DEALS_SCROLL_DELAY * 1000
+            )
+
+        logger.info(
+            "Daily Deals collection finished: %s",
+            len(deals)
+        )
+
+    except RuntimeError:
+        raise
+
+    except PlaywrightTimeoutError:
+
+        logger.warning(
+            "Daily Deals page timed out."
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Daily Deals scraping error."
+        )
+
+    return list(deals.values())
+
+
+# =====================================================
 # EXPORT EXCEL AND CSV
 # =====================================================
 
-def export_results(all_products):
-
-    if not all_products:
-
-        logger.warning(
-            "No products to export."
-        )
-
-        return
+def export_results(all_products, daily_deals=None):
 
     create_output_directory()
+
+    daily_deals = daily_deals or []
 
     dataframe = pd.DataFrame(
         all_products
     )
 
-    dataframe.drop_duplicates(
-        subset=["ASIN"],
-        keep="first",
-        inplace=True
+    if not dataframe.empty:
+
+        dataframe.drop_duplicates(
+            subset=["ASIN"],
+            keep="first",
+            inplace=True
+        )
+
+    deals_dataframe = pd.DataFrame(
+        daily_deals
     )
 
-    dataframe.to_csv(
-        CSV_FILE,
-        index=False,
-        encoding="utf-8-sig"
-    )
+    if not deals_dataframe.empty:
+
+        deals_dataframe.drop_duplicates(
+            subset=["ASIN"],
+            keep="first",
+            inplace=True
+        )
+
+    if not dataframe.empty:
+
+        dataframe.to_csv(
+            CSV_FILE,
+            index=False,
+            encoding="utf-8-sig"
+        )
 
     with pd.ExcelWriter(
         EXCEL_FILE,
         engine="openpyxl"
     ) as writer:
 
-        dataframe.to_excel(
-            writer,
-            sheet_name="All Products",
-            index=False
-        )
+        if not dataframe.empty:
 
-        for category, category_df in dataframe.groupby(
-            "Category"
-        ):
-
-            sheet_name = re.sub(
-                r'[\\/*?:\[\]]',
-                "_",
-                category
-            )[:31]
-
-            category_df.to_excel(
+            dataframe.to_excel(
                 writer,
-                sheet_name=sheet_name,
+                sheet_name="All Products",
+                index=False
+            )
+
+            for category, category_df in dataframe.groupby(
+                "Category"
+            ):
+
+                sheet_name = re.sub(
+                    r'[\\/*?:\[\]]',
+                    "_",
+                    str(category)
+                )[:31]
+
+                category_df.to_excel(
+                    writer,
+                    sheet_name=sheet_name,
+                    index=False
+                )
+
+        if not deals_dataframe.empty:
+
+            deals_dataframe.to_excel(
+                writer,
+                sheet_name="Daily Deals",
                 index=False
             )
 
@@ -940,20 +1223,7 @@ def export_results(all_products):
                     60
                 )
 
-    logger.info(
-        "Excel generated: %s",
-        EXCEL_FILE
-    )
-
-    logger.info(
-        "CSV generated: %s",
-        CSV_FILE
-    )
-
-    logger.info(
-        "Total exported products: %s",
-        len(dataframe)
-    )
+    logger.info("Excel generated: %s", EXCEL_FILE)
 
 
 # =====================================================
@@ -968,12 +1238,6 @@ def main():
     print(" AMAZON INDIA PRODUCT RESEARCH TOOL")
     print("======================================")
 
-    print("\nAffiliate ID:", AFFILIATE_TAG)
-
-    # -------------------------------------------------
-    # CATEGORY INPUT
-    # -------------------------------------------------
-
     categories_from_env = os.environ.get(
         "SCRAPER_CATEGORIES",
         ""
@@ -983,25 +1247,16 @@ def main():
 
         raw_categories = categories_from_env
 
-        logger.info(
-            "Categories received from environment."
-        )
-
     elif IS_CI:
 
         raise RuntimeError(
-            "SCRAPER_CATEGORIES is missing. "
-            "Start the workflow using Run workflow."
+            "SCRAPER_CATEGORIES is missing."
         )
 
     else:
 
         print(
-            "\nEnter multiple categories separated by semicolon."
-        )
-
-        print(
-            "Example: Wireless Earbuds;Smart Watches;Headphones"
+            "\nEnter categories separated by semicolons."
         )
 
         raw_categories = input(
@@ -1015,14 +1270,7 @@ def main():
     ]
 
     if not categories:
-
-        raise ValueError(
-            "Please provide at least one category."
-        )
-
-    # -------------------------------------------------
-    # PRODUCT COUNT INPUT
-    # -------------------------------------------------
+        raise ValueError("No categories supplied.")
 
     target_from_env = os.environ.get(
         "SCRAPER_TARGET",
@@ -1041,28 +1289,18 @@ def main():
 
         target = int(
             input(
-                f"\nProducts per category "
-                f"(default {TARGET_PRODUCTS}): "
+                f"Products per category (default {TARGET_PRODUCTS}): "
             ) or TARGET_PRODUCTS
         )
 
     if target <= 0:
+        raise ValueError("Invalid product count.")
 
-        raise ValueError(
-            "Product count must be greater than zero."
-        )
-
-    logger.info(
-        "Categories: %s",
-        categories
-    )
-
-    logger.info(
-        "Products per category: %s",
-        target
-    )
+    logger.info("Categories: %s", categories)
+    logger.info("Products per category: %s", target)
 
     all_products = []
+    daily_deals = []
 
     browser = None
 
@@ -1084,10 +1322,6 @@ def main():
 
             page = context.new_page()
 
-            # -------------------------------------------------
-            # LOCAL BROWSER INITIALIZATION
-            # -------------------------------------------------
-
             if not IS_CI:
 
                 page.goto(
@@ -1096,21 +1330,15 @@ def main():
                     timeout=60000
                 )
 
-                print(
-                    "\nAmazon browser opened."
-                )
-
-                print(
-                    "Complete any normal consent prompt manually."
-                )
+                print("\nAmazon browser opened.")
 
                 input(
-                    "\nPress ENTER to start..."
+                    "\nPress ENTER to start scraping..."
                 )
 
-            # -------------------------------------------------
-            # PROCESS CATEGORIES
-            # -------------------------------------------------
+            # -----------------------------------------
+            # CATEGORY SCRAPING
+            # -----------------------------------------
 
             for category in categories:
 
@@ -1124,8 +1352,10 @@ def main():
                     target
                 )
 
-                print(
-                    f"\nFound {len(products)} products."
+                logger.info(
+                    "%s products found in %s",
+                    len(products),
+                    category
                 )
 
                 for index, product in enumerate(
@@ -1134,46 +1364,97 @@ def main():
                 ):
 
                     print(
-                        f"\nProduct {index}/{len(products)}:"
+                        f"{category}: {index}/{len(products)}"
                     )
 
-                    print(
-                        product.get("Product Name", "")
-                    )
-
-                    detailed_product = (
-                        scrape_product_details(
-                            page,
-                            product
-                        )
+                    detailed_product = scrape_product_details(
+                        page,
+                        product
                     )
 
                     all_products.append(
                         detailed_product
                     )
 
-                export_results(
+            # -----------------------------------------
+            # DAILY DEALS SCRAPING
+            # -----------------------------------------
+
+            print("\nProcessing Amazon Daily Deals...")
+
+            daily_deals = scrape_daily_deals(page)
+
+            print(
+                "\nDaily Deals found:",
+                len(daily_deals)
+            )
+
+            # Try to get detailed information for deals.
+            for index, deal in enumerate(
+                daily_deals
+            ):
+
+                print(
+                    f"Daily Deal details: {index + 1}/{len(daily_deals)}"
+                )
+
+                scrape_product_details(
+                    page,
+                    deal
+                )
+
+            # -----------------------------------------
+            # MAIN GOOGLE SHEET SYNC
+            # -----------------------------------------
+
+            try:
+
+                sync_result = sync_products_to_google_sheet(
                     all_products
                 )
 
-                # Sync detailed products, not search-only products.
+                logger.info(
+                    "Main sheet sync completed: %s",
+                    sync_result
+                )
+
+            except Exception:
+
+                logger.exception(
+                    "Main Google Sheet sync failed."
+                )
+
+            # -----------------------------------------
+            # DAILY DEALS GOOGLE SHEET SYNC
+            # -----------------------------------------
+
+            if daily_deals:
+
                 try:
 
-                    sync_result = sync_products_to_google_sheet(
-                        products
+                    deals_result = sync_daily_deals_to_google_sheet(
+                        daily_deals
                     )
 
                     logger.info(
-                        "Google Sheets sync completed: %s records.",
-                        sync_result
+                        "Daily Deals sync completed: %s",
+                        deals_result
                     )
 
                 except Exception:
 
                     logger.exception(
-                        "Google Sheets sync failed. "
-                        "Local exports are still available."
+                        "Daily Deals Google Sheet sync failed."
                     )
+
+            # -----------------------------------------
+            # EXPORT
+            # -----------------------------------------
+
+            export_results(
+                all_products,
+                daily_deals
+            )
 
     except KeyboardInterrupt:
 
@@ -1181,25 +1462,16 @@ def main():
             "Scraping stopped by user."
         )
 
-        print(
-            "\nApplication stopped by user."
-        )
-
     except RuntimeError as error:
 
         logger.error(
-            "Amazon access restriction or runtime error: %s",
+            "Runtime/access error: %s",
             error
         )
 
         print(
-            "\nAmazon access restriction:",
+            "\nScraper stopped:",
             error
-        )
-
-        print(
-            "Scraper stopped without attempting to bypass "
-            "the restriction."
         )
 
     except Exception:
@@ -1212,39 +1484,13 @@ def main():
 
     finally:
 
-        if all_products:
-
-            export_results(
-                all_products
-            )
-
-            try:
-
-                sync_result = sync_products_to_google_sheet(
-                    all_products
-                )
-
-                logger.info(
-                    "Final Google Sheets sync: %s records.",
-                    sync_result
-                )
-
-            except Exception:
-
-                logger.exception(
-                    "Final Google Sheets sync failed."
-                )
-
         if browser is not None:
 
             try:
-
                 browser.close()
-
             except Exception:
-
                 logger.exception(
-                    "Could not close browser cleanly."
+                    "Could not close browser."
                 )
 
     print("\n======================================")
@@ -1252,8 +1498,13 @@ def main():
     print("======================================")
 
     print(
-        "\nTotal products:",
+        "\nCategory products:",
         len(all_products)
+    )
+
+    print(
+        "Daily Deals:",
+        len(daily_deals)
     )
 
     print(
