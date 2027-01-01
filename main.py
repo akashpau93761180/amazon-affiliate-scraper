@@ -712,10 +712,12 @@ def search_products(page, category, target_count):
             break
 
         search_url = (
-            f"{AMAZON_BASE_URL}/s?"
-            f"k={category.replace(' ', '+')}"
-            f"&page={page_number}"
-        )
+    f"{AMAZON_BASE_URL}/s?"
+    f"{urlencode({
+        'k': category,
+        'page': page_number
+    })}"
+)
 
         try:
 
