@@ -700,6 +700,7 @@ def check_access(page):
 # AMAZON SEARCH PRODUCTS
 # =====================================================
 
+
 def search_products(page, category, target_count):
 
     logger.info("Searching category: %s", category)
@@ -712,30 +713,82 @@ def search_products(page, category, target_count):
             break
 
         search_url = (
-    f"{AMAZON_BASE_URL}/s?"
-    f"{urlencode({
-        'k': category,
-        'page': page_number
-    })}"
-)
+            f"{AMAZON_BASE_URL}/s?"
+            f"{urlencode({'k': category, 'page': page_number})}"
+        )
 
         try:
 
-            page.goto(
+            logger.info(
+                "Opening search URL: %s",
+                search_url
+            )
+
+            response = page.goto(
                 search_url,
                 wait_until="domcontentloaded",
                 timeout=60000
             )
 
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(3000)
 
+            logger.info(
+                "DEBUG | Category=%s | Page=%s | HTTP Status=%s | URL=%s | Title=%s",
+                category,
+                page_number,
+                response.status if response else "No response",
+                page.url,
+                page.title()
+            )
+
+            # Check CAPTCHA and Amazon access restrictions.
             check_access(page)
 
             cards = page.locator(
                 '[data-component-type="s-search-result"]'
             )
 
-            for index in range(cards.count()):
+            cards_count = cards.count()
+
+            logger.info(
+                "DEBUG | Category=%s | Page=%s | Product Cards=%s",
+                category,
+                page_number,
+                cards_count
+            )
+
+            # Log sample ASINs for diagnosis.
+            sample_asins = []
+
+            for i in range(min(cards_count, 3)):
+
+                sample_asins.append(
+                    cards.nth(i).get_attribute("data-asin")
+                )
+
+            logger.info(
+                "DEBUG | Sample ASINs: %s",
+                sample_asins
+            )
+
+            # If no cards are found, inspect the returned page.
+            if cards_count == 0:
+
+                body_text = safe_text(
+                    page.locator("body")
+                )
+
+                logger.warning(
+                    "DEBUG | No product cards found. Page content: %s",
+                    body_text[:1000]
+                )
+
+                logger.warning(
+                    "DEBUG | Page HTML preview: %s",
+                    page.locator("body").inner_html(timeout=5000)[:1500]
+                )
+
+            for index in range(cards_count):
 
                 card = cards.nth(index)
 
