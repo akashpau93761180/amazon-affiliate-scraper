@@ -2,30 +2,41 @@
 name: Amazon India Product Research
 
 on:
+  schedule:
+    - cron: '30 21 * * *'
+
   workflow_dispatch:
     inputs:
       categories:
         description: 'Categories separated by semicolons'
-        required: true
+        required: false
         type: string
+
       products_per_category:
         description: 'Maximum products per category'
-        required: true
-        default: '20'
+        required: false
+        default: '50'
         type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: amazon-product-research
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     env:
       CI: 'true'
-      SCRAPER_CATEGORIES: ${{ inputs.categories }}
-      SCRAPER_TARGET: ${{ inputs.products_per_category }}
+
+      SCRAPER_CATEGORIES: ${{ inputs.categories || 'Clothing & Accessories;Appliances;Mobiles;Laptops;Electronics;Home & Kitchen;Beauty & Personal Care' }}
+
+      SCRAPER_TARGET: ${{ inputs.products_per_category || '50' }}
+
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
 
     steps:
@@ -42,7 +53,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
-          python -m playwright --version
 
       - name: Install Chromium and dependencies
         run: python -m playwright install --with-deps chromium
