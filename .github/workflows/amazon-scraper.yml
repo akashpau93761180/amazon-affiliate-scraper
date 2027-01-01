@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       categories:
-        description: 'Categories separated by semicolons'
+        description: 'Categories separated by semicolons (blank = all 30 categories)'
         required: false
         type: string
 
@@ -28,12 +28,12 @@ concurrency:
 jobs:
   scrape:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
 
     env:
       CI: 'true'
 
-      SCRAPER_CATEGORIES: ${{ inputs.categories || 'Clothing & Accessories;Appliances;Mobiles;Laptops;Electronics;Home & Kitchen;Beauty & Personal Care' }}
+      SCRAPER_CATEGORIES: ${{ inputs.categories || 'Clothing & Accessories;Appliances;Car & Motorbike;Baby;Beauty;Books;Movies & TV Shows;Electronics;Furniture;Gift Cards;Gourmet & Specialty Foods;Health & Personal Care;Home & Kitchen;Industrial & Scientific;Jewellery;Kindle Store;Lawn & Garden;Luggage & Bags;Luxury Beauty;Music;Musical Instruments;Office Products;Amazon Pantry;Computers & Accessories;Pet Supplies;Shoes & Handbags;Software;Sports, Fitness & Outdoors;Toys & Games;Video Games;Watches' }}
 
       SCRAPER_TARGET: ${{ inputs.products_per_category || '50' }}
 
